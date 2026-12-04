@@ -28,7 +28,8 @@ def cli_fixture(tmp_path, monkeypatch):
     out = tmp_path / "output"
     sdk = SimpleNamespace(files_uploaded={}, accepted={}, visible=True, lose_reply=False,
                           paid_retry_options=[], list_pages=[], parallel_prompts=[], list_disconnect=False,
-                          reject_next=None, create_attempts=[], history_additions=[], web_prompts=[])
+                          reject_next=None, create_attempts=[], history_additions=[], web_prompts=[],
+                          after_accept=None)
 
     def upload(file, purpose):
         assert purpose == "batch"
@@ -55,6 +56,8 @@ def cli_fixture(tmp_path, monkeypatch):
             ),
         )
         sdk.accepted[batch_id] = item
+        if sdk.after_accept is not None:
+            sdk.after_accept(input_file_id)
         if sdk.lose_reply:
             failure = sdk.lose_reply
             sdk.lose_reply = False
@@ -93,7 +96,7 @@ def cli_fixture(tmp_path, monkeypatch):
     async def generate(**kwargs):
         sdk.parallel_prompts.append(kwargs["prompt"])
         await asyncio.sleep(0)
-        return SimpleNamespace(data=[SimpleNamespace(b64_json=PNG_B64)])
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=PNG_B64) for _ in range(kwargs["n"])])
 
     def generate_web(**kwargs):
         sdk.web_prompts.append(kwargs["prompt"])
@@ -164,6 +167,52 @@ def test_closed_progress_pipe_does_not_cancel_parallel_results(cli_fixture, monk
     } == cli_fixture.hashes
 
 
+def test_parallel_saves_another_paid_row_when_a_retry_diagnostic_fails(cli_fixture, monkeypatch, capsys):
+    diagnostic_failed = asyncio.Event()
+    first_prompt = big.build_prompt(CHAR, cli_fixture.rows[0])
+    second_prompt = big.build_prompt(CHAR, cli_fixture.rows[1])
+
+    class PipeClosesDuringRetry(io.StringIO):
+        def write(self, value):
+            if "Retry" in value:
+                diagnostic_failed.set()
+                raise BrokenPipeError("closed fixture retry pipe")
+            return super().write(value)
+
+    async def generate(**kwargs):
+        if kwargs["prompt"] == first_prompt:
+            raise OSError("synthetic provider interruption")
+        await diagnostic_failed.wait()
+        for _ in range(8):
+            await asyncio.sleep(0)  # let the other task exit before this paid reply arrives
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=PNG_B64)])
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda api_key: SimpleNamespace(
+        images=SimpleNamespace(generate=generate),
+    ))
+    with monkeypatch.context() as redirected:
+        redirected.setattr(sys, "stdout", PipeClosesDuringRetry())
+        with pytest.raises(BrokenPipeError, match="closed fixture retry pipe"):
+            cli_fixture.invoke("parallel", "--concurrency", "2", "--min-interval", "0")
+    saved = {row["prompt_hash"] for row in cli_fixture.manifest().data.values() if row.get("filename")}
+    assert saved == {big.prompt_hash(second_prompt)}
+    assert "Row 1 did not finish" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["parallel", "batch"])
+def test_cli_checks_the_requested_count_against_existing_files(cli_fixture, command):
+    cli_fixture.invoke("parallel", "--min-interval", "0")
+    assert len(list(cli_fixture.out.rglob("*.png"))) == 2
+    if command == "parallel":
+        cli_fixture.invoke("parallel", "--min-interval", "0", "--n", "2")
+        assert len(cli_fixture.sdk.parallel_prompts) == 4
+        assert len(list(cli_fixture.out.rglob("*.png"))) == 6
+    else:
+        cli_fixture.invoke("batch", "--n", "2")
+        assert cli_fixture.manifest().get_pending_batches() == ["batch_1"]
+        assert [row["body"]["n"] for row in cli_fixture.sdk.files_uploaded["file_1"]] == [2, 2]
+
+
 def test_ack_is_durable_before_a_broken_output_pipe(cli_fixture, monkeypatch):
     class ClosedAtAcknowledgement(io.StringIO):
         def write(self, value):
@@ -178,6 +227,17 @@ def test_ack_is_durable_before_a_broken_output_pipe(cli_fixture, monkeypatch):
     assert cli_fixture.manifest().get_pending_batches() == ["batch_1"]
     cli_fixture.invoke("batch")
     assert len(cli_fixture.sdk.accepted) == 1
+
+
+def test_batch_reports_when_the_accepted_id_cannot_be_recorded(cli_fixture, capsys):
+    cli_fixture.sdk.after_accept = lambda file_id: cli_fixture.manifest().discard_batch_submission(file_id)
+    with pytest.raises(RuntimeError, match="no local acknowledgement"):
+        cli_fixture.invoke("batch", "--chunk-size", "1")
+    receipt = capsys.readouterr()
+    assert "Accepted Batch batch_1 for input file_1" in receipt.err
+    assert "Batch submitted" not in receipt.out and "All batches submitted" not in receipt.out
+    assert cli_fixture.sdk.create_attempts == ["file_1"]
+    assert not cli_fixture.manifest().get_pending_batches()
 
 
 @pytest.mark.parametrize("failure,error", [
@@ -252,6 +312,7 @@ def test_failed_local_ack_write_recovers_with_original_lineage(cli_fixture, monk
     saved = cli_fixture.manifest()
     assert saved.get_pending_batches() == []
     assert set(saved.batch_submissions()) == {"file_1"}
+    assert not any(row.get("status") == "pending" for row in saved.data.values())
 
     flags = ("--batch-id", "batch_1") if mode == "explicit" else ()
     cli_fixture.invoke("batch-status", *flags)
@@ -321,6 +382,9 @@ def test_cli_names_the_held_rows_and_preserves_them_on_absence(cli_fixture, caps
         receipt = capsys.readouterr()
         assert "Row 1 is on hold from an unresolved Batch submission" in receipt.out
         assert "Row 2 is on hold from an unresolved Batch submission" in receipt.out
+        if command == "parallel":
+            assert "No rows are eligible for generation." in receipt.out
+            assert "All rows already generated" not in receipt.out
     cli_fixture.invoke("batch-status")
     assert "--resolve-input file_1" in capsys.readouterr().err
     assert cli_fixture.sdk.create_attempts == ["file_1"]
@@ -388,11 +452,25 @@ def test_confirmation_does_not_clear_a_hold_after_history_problem(cli_fixture, c
     with pytest.raises(openai.APIConnectionError):
         cli_fixture.invoke("batch")
 
+    if history_problem == "conflicting-ids":
+        cli_fixture.invoke("batch-status")
+        assert not cli_fixture.manifest().get_pending_batches()
     cli_fixture.invoke("batch-status", "--resolve-input", "file_1", "--confirm-unaccepted")
     assert expected in capsys.readouterr().err
     assert set(cli_fixture.manifest().batch_submissions()) == {"file_1"}
     assert not cli_fixture.manifest().get_pending_batches()
     assert cli_fixture.sdk.create_attempts == ["file_1"]
+
+
+def test_status_checks_the_next_batch_after_an_expiry_without_output(cli_fixture):
+    cli_fixture.invoke("batch", "--chunk-size", "1")
+    expired = cli_fixture.sdk.accepted["batch_1"]
+    expired.status = "expired"
+    expired.output_file_id = None
+    cli_fixture.invoke("batch-status")
+    manifest = cli_fixture.manifest()
+    assert not manifest.get_pending_batches()
+    assert [row["batch_id"] for row in manifest.data.values() if row.get("filename")] == ["batch_2"]
 
 
 def test_confirmation_without_a_target_is_rejected_before_history(cli_fixture, capsys):

@@ -552,8 +552,9 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             continue
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph, n_per_row):
-            if manifest.is_batch_held(ph):
+        status = manifest.row_status(ph, n_per_row)
+        if status:
+            if status == "held":
                 held_rows += 1
             continue
         jobs_to_run.append((i, row, prompt, ph))

@@ -383,9 +383,13 @@ class Manifest:
             self._save()
 
     def has_hash(self, ph: str, required_images: int = 1) -> bool:
-        """True when a saved image count or a tracked submission covers this prompt."""
+        """Whether a saved result or Batch submission already covers this row."""
+        return self.row_status(ph, required_images) is not None
+
+    def row_status(self, ph: str, required_images: int) -> str | None:
+        """Describe why a row can be skipped or return None when it is eligible."""
         if self.is_batch_held(ph):
-            return True
+            return "held"
         active = set(self.get_pending_batches())
         saved_paths = set()
         for key, entry in self.data.items():
@@ -394,15 +398,15 @@ class Manifest:
             if entry.get("prompt_hash") != ph:
                 continue
             if entry.get("status") == "pending" and entry.get("batch_id") in active:
-                return True
+                return "pending"
             filename = entry.get("filename")
             if filename and not entry.get("partial"):
                 path = self.path.parent / filename.replace("\\", "/")
                 if path.is_file():
                     saved_paths.add(path)
                     if len(saved_paths) >= required_images:
-                        return True
-        return False
+                        return "saved"
+        return None
 
     def release_pending(self, batch_id: str) -> int:
         """Drop the pending rows of a finished batch so they can be retried. Returns the count."""
@@ -441,12 +445,42 @@ class Manifest:
         self._stage_entry(key, entry)
         self._save()
 
+    @contextlib.contextmanager
+    def batch_import_lock(self):
+        """Serialize terminal imports across CLI processes and refresh before reading."""
+        lock = self.path.with_name(".batch-import.lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        # Leave this file in place. Waiters may already hold handles to this inode.
+        with lock.open("a+b") as handle:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            self.data = self._read()
+            yield
+
+    def batch_pending_row(self, batch_id: str, custom_id: str) -> tuple[str | None, dict]:
+        for key in (self._batch_row_key(batch_id, custom_id), f"pending_{custom_id}"):
+            entry = self.data.get(key, {})
+            if entry.get("batch_id") == batch_id and entry.get("status") == "pending":
+                return key, entry
+        return None, {}
+
+    @staticmethod
+    def _batch_row_key(batch_id: str, custom_id: str) -> str:
+        return f"pending_{batch_id}:{custom_id}"
+
     def batch_submissions(self) -> dict[str, dict]:
         return self.data.get("_meta", {}).get("batch_submissions", {})
 
-    def is_batch_held(self, prompt: str) -> bool:
+    def is_batch_held(self, ph: str) -> bool:
         return any(
-            row["prompt_hash"] == prompt
+            row["prompt_hash"] == ph
             for rows in self.batch_submissions().values()
             for row in rows.values()
         )
@@ -465,23 +499,33 @@ class Manifest:
 
         return self._save(discard)
 
-    def record_batch(self, file_id: str, batch_id: str):
-        """Replace the matching intent with its tracked batch and rows in one save."""
+    def record_batch(self, file_id: str, batch_id: str) -> bool:
+        """Replace the matching intent in one save or verify this Batch is already tracked."""
         def record(disk):
             meta = disk.get("_meta", {})
             rows = meta.get("batch_submissions", {}).pop(file_id, None)
             if rows is None:
-                # Another reader already recorded this intent under the same lock.
-                return
+                # A status check may already have tracked or imported the batch.
+                return batch_id in meta.get("pending_batches", []) or any(
+                    isinstance(row, dict) and row.get("batch_id") == batch_id and row.get("filename")
+                    for row in disk.values()
+                )
             pending = meta.setdefault("pending_batches", [])
             if batch_id not in pending:
                 pending.append(batch_id)
             for custom_id, row in rows.items():
-                disk[f"pending_{custom_id}"] = {
+                disk[self._batch_row_key(batch_id, custom_id)] = {
                     **row, "custom_id": custom_id, "batch_id": batch_id, "status": "pending",
                 }
+            return True
 
-        self._save(record)
+        return self._save(record)
+
+    def add_entries(self, entries: dict[str, dict]):
+        for key, entry in entries.items():
+            self._stage_entry(key, entry)
+        if entries:
+            self._save()
 
     def add_batch_ids(self, batch_ids: list[str]):
         meta = self.data.setdefault("_meta", {})
@@ -590,17 +634,31 @@ def manifest_key(output_dir: Path, path: Path) -> str:
 
 
 def _write_new(folder: Path, char_name: str, file_idx: int, fmt: str, data: bytes) -> Path:
-    """Write to the first free index at or after file_idx; never replaces a file."""
+    """Publish a finished file at the first free index without replacing any image."""
     folder.mkdir(parents=True, exist_ok=True)
-    idx = file_idx
-    while True:
-        filepath = folder / f"{char_name}_{idx:04d}.{fmt}"
-        try:
-            with open(filepath, "xb") as f:
-                f.write(data)
-            return filepath
-        except FileExistsError:
-            idx += 1
+    staged = folder / f".image-{uuid.uuid4().hex}.tmp"
+    handle = open(staged, "xb")
+    try:
+        with handle as f:
+            if f.write(data) != len(data):
+                raise OSError("Short write while saving image")
+
+        idx = file_idx
+        while True:
+            filepath = folder / f"{char_name}_{idx:04d}.{fmt}"
+            try:
+                # Windows rename and the POSIX hard-link operation both refuse
+                # to replace an existing destination.
+                if os.name == "nt":
+                    os.rename(staged, filepath)
+                else:
+                    os.link(staged, filepath)
+                return filepath
+            except FileExistsError:
+                idx += 1
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
 
 
 def save_image(b64_data: str, output_dir: Path, char_name: str, category: str,
@@ -660,17 +718,30 @@ def generate_fal(prompt: str, model: str, size: str, fmt: str,
 # Parallel mode
 # ---------------------------------------------------------------------------
 
-async def generate_one(client, prompt: str, args, semaphore, rate_event,
-                       min_interval: float) -> list[str]:
+class RequestPacer:
+    """Space the SDK call starts while allowing requests in flight together."""
+
+    def __init__(self, min_interval: float):
+        self.interval = max(0.0, min_interval)
+        self.next_start = 0.0
+        self.lock = asyncio.Lock()
+
+    async def wait(self):
+        async with self.lock:
+            loop = asyncio.get_running_loop()
+            delay = self.next_start - loop.time()
+            while delay > 0:
+                await asyncio.sleep(delay)
+                delay = self.next_start - loop.time()
+            self.next_start = loop.time() + self.interval
+
+
+async def generate_one(client, prompt: str, args, semaphore, pacer: RequestPacer) -> list[str]:
     """Generate image(s) for a single prompt with retry and rate limiting."""
     async with semaphore:
-        await rate_event.wait()
-
         for attempt in range(MAX_RETRIES):
+            await pacer.wait()
             try:
-                rate_event.clear()
-                asyncio.get_event_loop().call_later(min_interval, rate_event.set)
-
                 params = {
                     "model": args.model,
                     "prompt": prompt,
@@ -713,8 +784,9 @@ async def run_parallel(args, char: dict, variations: list[dict]):
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph, args.n):
-            if manifest.is_batch_held(ph):
+        status = manifest.row_status(ph, args.n)
+        if status:
+            if status == "held":
                 print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
             else:
                 print(f"  Skipping row {i + 1} (already generated or tracked by a batch)")
@@ -722,7 +794,7 @@ async def run_parallel(args, char: dict, variations: list[dict]):
         prompts_and_meta.append((i, row, prompt, ph))
 
     if not prompts_and_meta:
-        print("All rows already generated. Nothing to do.")
+        print("No rows are eligible for generation.")
         return
 
     total_images = len(prompts_and_meta) * args.n
@@ -735,33 +807,44 @@ async def run_parallel(args, char: dict, variations: list[dict]):
             return
 
     semaphore = asyncio.Semaphore(args.concurrency)
-    rate_event = asyncio.Event()
-    rate_event.set()
+    pacer = RequestPacer(args.min_interval)
 
     file_counter = manifest.next_index()
 
     completed = 0
     failed = 0
 
+    generated = 0
+
     async def process_row(idx, row, prompt, ph):
-        nonlocal file_counter, completed, failed
-        images = await generate_one(client, prompt, args, semaphore, rate_event, args.min_interval)
+        nonlocal file_counter, completed, failed, generated
+        images = await generate_one(client, prompt, args, semaphore, pacer)
         if not images:
             failed += 1
             return
 
         category = row.get("category", "general")
+        saved = {}
+        save_warnings = []
         for img_i, b64 in enumerate(images):
-            try:
-                filepath = save_image(b64, output_dir, char["name"], category, file_counter, args.format)
-            except Exception as e:
-                print(f"  Row {idx + 1}: image {img_i + 1} could not be saved: {e}")
-                failed += 1
-                return
-            fid = file_index_of(filepath)
-            file_counter = fid + 1
+            if not b64:
+                save_warnings.append(f"  Row {idx + 1}: image {img_i + 1} had no data")
+                continue
+            for save_try in range(MAX_RETRIES):
+                try:
+                    filepath = save_image(b64, output_dir, char["name"], category, file_counter, args.format)
+                    break
+                except Exception as e:
+                    if save_try < MAX_RETRIES - 1:
+                        await asyncio.sleep(BACKOFF_BASE ** (save_try + 1))
+                    else:
+                        save_warnings.append(f"  Row {idx + 1}: image {img_i + 1} could not be saved: {ascii(e)}")
+            else:
+                continue
+
+            file_counter = file_index_of(filepath) + 1
             key = manifest_key(output_dir, filepath)
-            manifest.add(key, {
+            saved[key] = {
                 "custom_id": make_custom_id(char["name"], row, idx, img_i),
                 "filename": str(filepath.relative_to(output_dir)),
                 "prompt_hash": ph,
@@ -770,16 +853,38 @@ async def run_parallel(args, char: dict, variations: list[dict]):
                 "size": args.size,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "batch_id": None,
-            })
-        completed += 1
+            }
+
+        expected = max(args.n, len(images))
+        partial = len(saved) < expected
+        if partial:
+            for entry in saved.values():
+                entry["partial"] = True
+        manifest.add_entries(saved)
+        generated += len(saved)
+        if partial:
+            failed += 1
+            progress = f"  Row {idx + 1}: PARTIAL - saved {len(saved)} of {expected} image(s)"
+        else:
+            completed += 1
+            progress = f"  [{completed}/{len(prompts_and_meta)}] Row {idx + 1} done - {len(saved)} image(s)"
         # A closed output pipe must not cancel other paid rows in gather().
         with contextlib.suppress(OSError):
-            print(f"  [{completed}/{len(prompts_and_meta)}] Row {idx + 1} done - {len(images)} image(s)")
+            for warning in save_warnings:
+                print(warning)
+            print(progress)
 
     tasks = [process_row(idx, row, prompt, ph) for idx, row, prompt, ph in prompts_and_meta]
-    await asyncio.gather(*tasks)
+    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+    errors = [(row[0], outcome) for row, outcome in zip(prompts_and_meta, outcomes)
+              if isinstance(outcome, BaseException)]
+    for idx, error in errors:
+        with contextlib.suppress(OSError):
+            print(f"  Row {idx + 1} did not finish - {ascii(error)}", file=sys.stderr)
 
-    print(f"\nDone. Generated: {completed * args.n} | Failed: {failed} | Output: {output_dir}")
+    print(f"\nDone. Generated: {generated} | Failed: {failed + len(errors)} | Output: {output_dir}")
+    if errors:
+        raise errors[0][1]
 
 
 # ---------------------------------------------------------------------------
@@ -833,9 +938,12 @@ def resolve_batch_input(client, manifest: Manifest, file_id: str, confirm_unacce
     batch_ids = matches.get(file_id, set())
     if len(batch_ids) == 1:
         batch_id = next(iter(batch_ids))
-        manifest.record_batch(file_id, batch_id)
-        print(f"Recovered Batch {batch_id} for input {file_id}.")
-        return batch_id
+        if manifest.record_batch(file_id, batch_id):
+            print(f"Recovered Batch {batch_id} for input {file_id}.")
+            return batch_id
+        print(f"Found accepted Batch {batch_id} for input {file_id}, but its local hold is no longer present.",
+              file=sys.stderr)
+        return None
 
     if batch_ids:
         print(f"Input {file_id} stays on hold because multiple Batch IDs refer to it. "
@@ -864,8 +972,9 @@ def run_batch(args, char: dict, variations: list[dict]):
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph, args.n):
-            if manifest.is_batch_held(ph):
+        status = manifest.row_status(ph, args.n)
+        if status:
+            if status == "held":
                 print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
             else:
                 print(f"  Skipping row {i + 1} (saved or covered by a batch)")
@@ -950,9 +1059,10 @@ def run_batch(args, char: dict, variations: list[dict]):
             raise
         batch_id = batch.id
         try:
-            manifest.record_batch(file_id, batch_id)
+            if not manifest.record_batch(file_id, batch_id):
+                raise RuntimeError("The accepted Batch has no local acknowledgement")
         except Exception:
-            # The durable input still holds the original rows if this write fails.
+            # An acknowledgement write failure leaves the original intent under its input ID.
             with contextlib.suppress(OSError):
                 print(f"Accepted Batch {batch_id} for input {file_id}; the local acknowledgement failed. "
                       f"Use batch-status --batch-id {batch_id} with the same output folder.",
@@ -969,11 +1079,49 @@ def run_batch(args, char: dict, variations: list[dict]):
 # Batch status / download
 # ---------------------------------------------------------------------------
 
+def _batch_image_format(b64_data: str) -> str:
+    # The status command can run long after submission, with different CLI
+    # flags or a legacy receipt. The returned bytes own the extension.
+    header = base64.b64decode(b64_data.lstrip()[:16])
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return "webp"
+    raise ValueError("Unrecognized batch image encoding")
+
+
+def _batch_receipts(entries):
+    """Index earlier receipts by result position, including old path-only records."""
+    found = {}
+    legacy = []
+    for key, entry in entries:
+        ordinal = entry.get("batch_result_index")
+        if ordinal is None:
+            legacy.append((key, entry))
+        else:
+            found[ordinal] = (key, entry)
+
+    ordinal = 0
+    for key, entry in sorted(legacy, key=lambda pair: file_index_of(Path(pair[1]["filename"]))):
+        while ordinal in found:
+            ordinal += 1
+        found[ordinal] = (key, entry)
+        ordinal += 1
+    return found
+
+
 def save_batch_results(jsonl_text: str, manifest: "Manifest", output_dir: Path,
                        char_name: str, batch_id: str, args) -> int:
-    """Save every image in a batch output file and record it. Returns the image count."""
+    """Save only unsettled results. Caller holds this store's batch import lock."""
     file_counter = manifest.next_index()
     downloaded = 0
+    outputs = {}
+    for key, entry in manifest.data.items():
+        if isinstance(entry, dict) and entry.get("batch_id") == batch_id and entry.get("filename"):
+            outputs.setdefault(entry.get("custom_id"), []).append((key, entry))
+
     for line in jsonl_text.strip().split("\n"):
         if not line.strip():
             continue
@@ -985,35 +1133,52 @@ def save_batch_results(jsonl_text: str, manifest: "Manifest", output_dir: Path,
             continue
 
         images = (result_obj.get("response") or {}).get("body", {}).get("data", [])
-        pending_key = f"pending_{custom_id}"
-        pending_entry = manifest.data.get(pending_key, {})
-        category = pending_entry.get("category")
+        pending_key, pending_entry = manifest.batch_pending_row(batch_id, custom_id)
+        receipts = _batch_receipts(outputs.get(custom_id, []))
+        original = pending_entry or (next(iter(receipts.values()))[1] if receipts else {})
+        category = original.get("category")
+        if not category and original.get("filename"):
+            category = Path(original["filename"].replace("\\", "/")).parent.name
         if not category:
-            # Older pending rows carry no category: custom_id is name_category_index.
             rest = custom_id[len(char_name) + 1:] if custom_id.startswith(char_name + "_") else custom_id
             category = rest.rsplit("_", 1)[0] or "general"
 
         saved_any = False
-        for img in images:
-            b64 = img.get("b64_json", "")
-            if not b64:
+        payloads = (img["b64_json"] for img in images if img.get("b64_json"))
+        for ordinal, b64 in enumerate(payloads):
+            old_key, old_entry = receipts.get(ordinal, (None, {}))
+            if old_key and (output_dir / old_entry["filename"].replace("\\", "/")).is_file():
+                saved_any = True
                 continue
-            filepath = save_image(b64, output_dir, char_name, category, file_counter, args.format)
-            fid = file_index_of(filepath)
-            file_counter = fid + 1
-            manifest.add(manifest_key(output_dir, filepath), {
+
+            fmt = _batch_image_format(b64)
+            filepath = save_image(b64, output_dir, char_name, category, file_counter, fmt)
+            file_counter = file_index_of(filepath) + 1
+            key = manifest_key(output_dir, filepath)
+            entry = {
                 "custom_id": custom_id,
                 "filename": str(filepath.relative_to(output_dir)),
-                "prompt_hash": pending_entry.get("prompt_hash", ""),
-                "model": pending_entry.get("model", args.model),
-                "quality": pending_entry.get("quality", args.quality),
-                "size": pending_entry.get("size", args.size),
+                "prompt_hash": original.get("prompt_hash", ""),
+                "model": original.get("model", args.model),
+                "quality": original.get("quality", args.quality),
+                "size": original.get("size", args.size),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "batch_id": batch_id,
-            })
+                "batch_result_index": ordinal,
+            }
+            try:
+                manifest.add(key, entry)
+            except OSError:
+                # If this receipt failed to publish, leave its result retryable.
+                with contextlib.suppress(OSError, ValueError):
+                    if key not in manifest._read():
+                        filepath.unlink(missing_ok=True)
+                raise
+            if old_key:
+                manifest.remove(old_key)
             saved_any = True
             downloaded += 1
-        if saved_any:
+        if saved_any and pending_key:
             manifest.remove(pending_key)
     return downloaded
 
@@ -1039,7 +1204,7 @@ def run_batch_status(args, char: dict, variations: list[dict], *,
         batch_ids = [args.batch_id]
     else:
         recover_batch_submissions(client, manifest)
-        # Terminal handling removes IDs from the manifest during this pass.
+        # Snapshot the IDs before terminal handling removes them.
         batch_ids = list(manifest.get_pending_batches())
         if not batch_ids:
             if not manifest.batch_submissions():
@@ -1062,16 +1227,19 @@ def run_batch_status(args, char: dict, variations: list[dict], *,
             # Save every paid result the batch did produce first (an expired or
             # cancelled batch can still carry completed rows), then free the
             # rows that produced nothing so a later run generates them again.
+            content = None
             if getattr(batch, "output_file_id", None):
-                print(f"    Downloading results...")
+                print("    Downloading results...")
                 content = client.files.content(batch.output_file_id)
-                downloaded = save_batch_results(content.text, manifest, output_dir, char["name"], bid, args)
-                print(f"    Downloaded {downloaded} image(s)")
             if batch.status == "failed" and getattr(batch, "error_file_id", None):
                 err_content = client.files.content(batch.error_file_id)
                 print(f"    Error details:\n{err_content.text[:500]}")
-            manifest.remove_batch_id(bid)
-            released = manifest.release_pending(bid)
+            with manifest.batch_import_lock():
+                if content is not None:
+                    downloaded = save_batch_results(content.text, manifest, output_dir, char["name"], bid, args)
+                    print(f"    Downloaded {downloaded} image(s)")
+                released = manifest.release_pending(bid)
+                manifest.remove_batch_id(bid)
             if batch.status != "completed":
                 print(f"    Batch {batch.status}. Removed from tracking.")
             if released:

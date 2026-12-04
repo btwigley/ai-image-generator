@@ -9,7 +9,7 @@ Batch image generation tool using **OpenAI** (GPT Image) and **fal.ai** (FLUX) m
 - **Batch generation** — Process dozens of variations in parallel or via OpenAI's batch API
 - **Web UI** — Flask-based prompt manager for crafting and testing prompts
 - **CLI** — Full command-line interface for automated pipelines
-- **Manifest tracking** — Tracks what was generated, with which settings, for reproducibility; a row already generated (or in a batch still being tracked) is skipped, and an existing image file is never overwritten
+- **Manifest tracking** — Skip rows with enough complete images still on disk or an outstanding Batch submission. If deleting or moving files leaves a row short, running it again requests the full selected image count and can incur a charge. Existing files are preserved.
 
 ## Setup
 
@@ -84,7 +84,8 @@ python batch_image_generator.py batch-status \
 
 `batch-status` checks every batch it is tracking (or one with `--batch-id`). When a batch
 finishes, fails, expires or is cancelled, every image it did produce is saved, and the rows
-that produced none can be generated again by the next run.
+that produced none can be generated again by the next run. The file extension comes from the
+returned bytes, so the status command does not need a `--format` flag.
 
 If submitting stops after an input uploads, run `batch-status` in the same output
 folder. The CLI looks up the saved input file ID and restores the original rows
@@ -125,6 +126,8 @@ or conflicting Batch IDs leave the hold in place.
 --min-interval    parallel only: min seconds between requests      (default: 0.5)
 --chunk-size      batch only: max rows per batch job               (default: 500)
 --batch-id        batch-status only: check one batch
+--resolve-input FILE_ID  batch-status only: check one unresolved input
+--confirm-unaccepted    batch-status only: release that input after verifying nonacceptance
 ```
 
 Run `python batch_image_generator.py <command> --help` for the authoritative list.

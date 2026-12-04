@@ -588,3 +588,69 @@ def test_character_style_is_used_and_replaces_the_photo_tier():
 def test_no_style_falls_back_to_the_category_tier():
     prompt = big.build_prompt(dict(CHAR), _row("flying a kite", "professional"))
     assert big.STYLE_TIERS["professional"]["style"] in prompt
+
+
+@pytest.mark.parametrize("failure", ["write", "short", "close"])
+def test_gallery_only_sees_completed_files(out, monkeypatch, failure):
+    client = webapp.app.test_client()
+    opened = []
+    during_write = []
+    actual_open = open
+
+    class FailedWrite:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def __enter__(self):
+            self.raw.__enter__()
+            return self
+
+        def __exit__(self, kind, exc, tb):
+            self.raw.__exit__(kind, exc, tb)
+            if failure == "close":
+                raise OSError("synthetic close failure")
+
+        def write(self, data):
+            count = self.raw.write(data if failure == "close" else data[:3])
+            self.raw.flush()
+            during_write.append(client.get("/api/gallery/audit").get_json())
+            if failure == "write":
+                raise OSError("synthetic write failure")
+            return count
+
+    def fail_once(path, mode="r", *args, **kwargs):
+        raw = actual_open(path, mode, *args, **kwargs)
+        if mode == "xb" and not opened:
+            opened.append(path)
+            return FailedWrite(raw)
+        return raw
+
+    monkeypatch.setattr(big, "open", fail_once, raising=False)
+    with pytest.raises(OSError):
+        big.save_image(PNG_B64, out, "audit", "morning", 1, "png")
+
+    assert during_write == [[]]
+    assert client.get("/api/gallery/audit").get_json() == []
+    assert not any(p.is_file() for p in out.rglob("*"))
+
+    saved = big.save_image(PNG_B64, out, "audit", "morning", 1, "png")
+    assert saved.name == "audit_0001.png"
+    assert client.get("/api/gallery/image/audit/morning/audit_0001.png").data == base64.b64decode(PNG_B64)
+
+
+def test_two_writers_publish_without_replacing_the_same_final_name(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate = threading.Barrier(2, timeout=3)
+    payloads = [PNG_B64, base64.b64encode(b"second PNG fixture").decode()]
+
+    def write(payload):
+        gate.wait()
+        return big.save_image(payload, tmp_path, "audit", "morning", 1, "png")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(write, payloads))
+
+    assert {p.name for p in paths} == {"audit_0001.png", "audit_0002.png"}
+    assert [p.read_bytes() for p in paths] == [base64.b64decode(payload) for payload in payloads]
+    assert not list(tmp_path.rglob("*.tmp"))
