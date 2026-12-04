@@ -543,6 +543,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
 
     jobs_to_run = []
     skipped_categories = []
+    held_rows = 0
     for i, row in list(valid_rows):
         try:
             safe_path_part(row.get("category") or "")
@@ -551,24 +552,34 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             continue
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph):
+        if manifest.has_hash(ph, n_per_row):
+            if manifest.is_batch_held(ph):
+                held_rows += 1
             continue
         jobs_to_run.append((i, row, prompt, ph))
 
     total = len(jobs_to_run)
+    hold_message = (
+        f"{held_rows} row(s) are on hold from an earlier CLI Batch submission. "
+        "Run batch-status in the same output folder to check it. See the README for recovery."
+    )
     with _jobs_lock:
         if job_id not in _jobs:
             return
-        _jobs[job_id]["total"] = total
-        _jobs[job_id]["status"] = "running"
+        job = _jobs[job_id]
+        job["total"] = total
+        job["status"] = "running" if total else "completed"
+        if held_rows:
+            if total:
+                job["log"].append(hold_message)
+            else:
+                job["status"] = "error"
+                job["error"] = hold_message
         if skipped_categories:
-            _jobs[job_id]["log"].append(
+            job["log"].append(
                 f"Skipped row(s) {', '.join(map(str, skipped_categories))}: invalid category")
 
     if total == 0:
-        with _jobs_lock:
-            if job_id in _jobs:
-                _jobs[job_id]["status"] = "completed"
         return
 
     file_counter = manifest.next_index()

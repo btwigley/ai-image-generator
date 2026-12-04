@@ -86,6 +86,25 @@ python batch_image_generator.py batch-status \
 finishes, fails, expires or is cancelled, every image it did produce is saved, and the rows
 that produced none can be generated again by the next run.
 
+If submitting stops after an input uploads, run `batch-status` in the same output
+folder. The CLI looks up the saved input file ID and restores the original rows
+when it finds the matching Batch. If you already know the accepted Batch ID,
+use `batch-status --batch-id <id>`. While a submission is unresolved, Batch,
+parallel and web generation skip its rows. To check one held input, use the file
+ID printed by the CLI.
+
+```bash
+python batch_image_generator.py batch-status -c char.json -v shots.csv \
+    --output output --resolve-input file-abc123
+```
+
+If OpenAI confirms that exact input was never accepted in the original project
+and the original submission command has ended, rerun the same check with
+`--confirm-unaccepted`. The command checks for an accepted Batch first, then
+releases only the confirmed input so you can generate those rows again. A
+missing history match alone is insufficient evidence. A failed history check
+or conflicting Batch IDs leave the hold in place.
+
 ### CLI Options
 
 ```

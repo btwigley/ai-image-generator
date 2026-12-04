@@ -27,6 +27,7 @@ import urllib.request
 import uuid
 from configparser import ConfigParser
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -381,24 +382,26 @@ class Manifest:
             self._changed.discard(key)
             self._save()
 
-    def has_hash(self, ph: str) -> bool:
-        """True when this prompt has a saved image or a batch still being tracked.
-
-        A pending entry whose batch is no longer tracked (failed, expired,
-        cancelled, or finished without this row) does not count, and neither
-        does an image saved from a row that did not save all of its results
-        ("partial"), so the row can be generated again.
-        """
+    def has_hash(self, ph: str, required_images: int = 1) -> bool:
+        """True when a saved image count or a tracked submission covers this prompt."""
+        if self.is_batch_held(ph):
+            return True
         active = set(self.get_pending_batches())
+        saved_paths = set()
         for key, entry in self.data.items():
             if key == "_meta" or not isinstance(entry, dict):
                 continue
             if entry.get("prompt_hash") != ph:
                 continue
-            if entry.get("filename") and not entry.get("partial"):
-                return True
             if entry.get("status") == "pending" and entry.get("batch_id") in active:
                 return True
+            filename = entry.get("filename")
+            if filename and not entry.get("partial"):
+                path = self.path.parent / filename.replace("\\", "/")
+                if path.is_file():
+                    saved_paths.add(path)
+                    if len(saved_paths) >= required_images:
+                        return True
         return False
 
     def release_pending(self, batch_id: str) -> int:
@@ -429,11 +432,56 @@ class Manifest:
                 best = max(best, int(tail))
         return best + 1
 
-    def add(self, key: str, entry: dict):
+    def _stage_entry(self, key: str, entry: dict):
         self.data[key] = entry
         self._changed.add(key)
         self._removed.discard(key)
+
+    def add(self, key: str, entry: dict):
+        self._stage_entry(key, entry)
         self._save()
+
+    def batch_submissions(self) -> dict[str, dict]:
+        return self.data.get("_meta", {}).get("batch_submissions", {})
+
+    def is_batch_held(self, prompt: str) -> bool:
+        return any(
+            row["prompt_hash"] == prompt
+            for rows in self.batch_submissions().values()
+            for row in rows.values()
+        )
+
+    def remember_batch_submission(self, file_id: str, rows: dict[str, dict]):
+        """Hold the uploaded input and its row metadata before the paid create."""
+        def remember(disk):
+            disk.setdefault("_meta", {}).setdefault("batch_submissions", {})[file_id] = rows
+
+        self._save(remember)
+
+    def discard_batch_submission(self, file_id: str) -> bool:
+        """Remove a single rejected or explicitly resolved submission hold."""
+        def discard(disk):
+            return disk.get("_meta", {}).get("batch_submissions", {}).pop(file_id, None) is not None
+
+        return self._save(discard)
+
+    def record_batch(self, file_id: str, batch_id: str):
+        """Replace the matching intent with its tracked batch and rows in one save."""
+        def record(disk):
+            meta = disk.get("_meta", {})
+            rows = meta.get("batch_submissions", {}).pop(file_id, None)
+            if rows is None:
+                # Another reader already recorded this intent under the same lock.
+                return
+            pending = meta.setdefault("pending_batches", [])
+            if batch_id not in pending:
+                pending.append(batch_id)
+            for custom_id, row in rows.items():
+                disk[f"pending_{custom_id}"] = {
+                    **row, "custom_id": custom_id, "batch_id": batch_id, "status": "pending",
+                }
+
+        self._save(record)
 
     def add_batch_ids(self, batch_ids: list[str]):
         meta = self.data.setdefault("_meta", {})
@@ -458,8 +506,8 @@ class Manifest:
         self._batches_added.discard(batch_id)
         self._save()
 
-    def _save(self):
-        """Merge this instance's changes into the file on disk, under the lock.
+    def _save(self, edit=None):
+        """Merge this instance's changes and an optional locked edit into the file on disk.
 
         The merged result is written to a temp file unique to this writer and
         swapped in, so a crash mid-write cannot leave a truncated manifest.
@@ -478,6 +526,7 @@ class Manifest:
                         pending.append(bid)
                 pending = [b for b in pending if b not in self._batches_removed]
                 disk.setdefault("_meta", {})["pending_batches"] = pending
+            result = edit(disk) if edit is not None else None
             tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(disk, f, indent=2, ensure_ascii=False)
@@ -487,6 +536,7 @@ class Manifest:
             self._removed.clear()
             self._batches_added.clear()
             self._batches_removed.clear()
+            return result
 
 
 # ---------------------------------------------------------------------------
@@ -663,8 +713,11 @@ async def run_parallel(args, char: dict, variations: list[dict]):
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph):
-            print(f"  Skipping row {i + 1} (already generated)")
+        if manifest.has_hash(ph, args.n):
+            if manifest.is_batch_held(ph):
+                print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
+            else:
+                print(f"  Skipping row {i + 1} (already generated or tracked by a batch)")
             continue
         prompts_and_meta.append((i, row, prompt, ph))
 
@@ -719,7 +772,9 @@ async def run_parallel(args, char: dict, variations: list[dict]):
                 "batch_id": None,
             })
         completed += 1
-        print(f"  [{completed}/{len(prompts_and_meta)}] Row {idx + 1} done — {len(images)} image(s)")
+        # A closed output pipe must not cancel other paid rows in gather().
+        with contextlib.suppress(OSError):
+            print(f"  [{completed}/{len(prompts_and_meta)}] Row {idx + 1} done - {len(images)} image(s)")
 
     tasks = [process_row(idx, row, prompt, ph) for idx, row, prompt, ph in prompts_and_meta]
     await asyncio.gather(*tasks)
@@ -731,24 +786,95 @@ async def run_parallel(args, char: dict, variations: list[dict]):
 # Batch mode
 # ---------------------------------------------------------------------------
 
+BATCH_IMAGE_ENDPOINT = "/v1/images/generations"
+BATCH_RECOVERY_PAGE_LIMIT = 5
+# OpenAI documents these codes as request refusals. A bare 429 may be ambiguous.
+BATCH_REFUSAL_429_CODES = {
+    "rate_limit_exceeded", "slow_down", "insufficient_quota", "credit_balance_exhausted",
+    "organization_usage_limit_exceeded", "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+}
+
+
+def find_batch_submissions(client, file_ids: set[str]) -> tuple[dict[str, set[str]], bool]:
+    """Find positive matches and report whether a history request failed."""
+    from openai import APIError
+
+    matches: dict[str, set[str]] = {}
+    try:
+        pages = client.batches.list(limit=100).iter_pages()
+        for page in islice(pages, BATCH_RECOVERY_PAGE_LIMIT):
+            for batch in page.data:
+                if batch.input_file_id in file_ids and batch.endpoint == BATCH_IMAGE_ENDPOINT:
+                    matches.setdefault(batch.input_file_id, set()).add(batch.id)
+    except APIError:
+        return matches, True
+    return matches, False
+
+
+def recover_batch_submissions(client, manifest: Manifest):
+    """Recover positive matches while preserving holds without confirmation."""
+    submissions = manifest.batch_submissions()
+    if not submissions:
+        return
+    matches, history_failed = find_batch_submissions(client, set(submissions))
+    for file_id, batch_ids in matches.items():
+        if len(batch_ids) == 1:
+            manifest.record_batch(file_id, next(iter(batch_ids)))
+    if history_failed:
+        print("Could not finish checking Batch history. Unresolved submissions stay on hold.", file=sys.stderr)
+    for file_id in manifest.batch_submissions():
+        print(f"  Batch input {file_id} is on hold. Use batch-status --resolve-input {file_id} to check it, "
+              "or use --batch-id when you know the accepted ID.", file=sys.stderr)
+
+
+def resolve_batch_input(client, manifest: Manifest, file_id: str, confirm_unaccepted: bool) -> str | None:
+    matches, history_failed = find_batch_submissions(client, {file_id})
+    batch_ids = matches.get(file_id, set())
+    if len(batch_ids) == 1:
+        batch_id = next(iter(batch_ids))
+        manifest.record_batch(file_id, batch_id)
+        print(f"Recovered Batch {batch_id} for input {file_id}.")
+        return batch_id
+
+    if batch_ids:
+        print(f"Input {file_id} stays on hold because multiple Batch IDs refer to it. "
+              "Verify the accepted ID and use batch-status --batch-id.", file=sys.stderr)
+    elif history_failed:
+        print(f"Input {file_id} stays on hold because the Batch history check failed.", file=sys.stderr)
+    elif not confirm_unaccepted:
+        print(f"Input {file_id} stays on hold. If OpenAI confirms this exact input was never accepted "
+              "and the original command has ended, repeat with --confirm-unaccepted.", file=sys.stderr)
+    elif manifest.discard_batch_submission(file_id):
+        print(f"Released the confirmed unaccepted input {file_id}. Its rows can be generated again.")
+    else:
+        print(f"Input {file_id} has no unresolved hold in this output folder.")
+    return None
+
+
 def run_batch(args, char: dict, variations: list[dict]):
-    from openai import OpenAI
+    from openai import APIStatusError, OpenAI
     client = OpenAI(api_key=load_api_key())
 
     output_dir = Path(args.output)
     manifest = Manifest(output_dir)
+    recover_batch_submissions(client, manifest)
 
     jobs = []
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        if manifest.has_hash(ph):
-            print(f"  Skipping row {i + 1} (already generated)")
+        if manifest.has_hash(ph, args.n):
+            if manifest.is_batch_held(ph):
+                print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
+            else:
+                print(f"  Skipping row {i + 1} (saved or covered by a batch)")
             continue
         jobs.append((i, row, prompt, ph))
 
     if not jobs:
-        print("All rows already generated. Nothing to do.")
+        if not manifest.batch_submissions():
+            print("All rows already generated or covered by a batch. Nothing to submit.")
         return
 
     total_images = len(jobs) * args.n
@@ -763,9 +889,12 @@ def run_batch(args, char: dict, variations: list[dict]):
     chunks = [jobs[i:i + args.chunk_size] for i in range(0, len(jobs), args.chunk_size)]
     print(f"Submitting {len(chunks)} batch(es) ({len(jobs)} total jobs, chunk size {args.chunk_size})...\n")
 
+    # Without a provider idempotency key, an SDK retry could buy a second batch.
+    create_batch = client.with_options(max_retries=0).batches.create
     batch_ids = []
     for ci, chunk in enumerate(chunks):
         lines = []
+        pending_rows = {}
         for idx, row, prompt, ph in chunk:
             body = {
                 "model": args.model,
@@ -784,9 +913,16 @@ def run_batch(args, char: dict, variations: list[dict]):
             lines.append(json.dumps({
                 "custom_id": custom_id,
                 "method": "POST",
-                "url": "/v1/images/generations",
+                "url": BATCH_IMAGE_ENDPOINT,
                 "body": body,
             }))
+            pending_rows[custom_id] = {
+                "prompt_hash": ph,
+                "model": args.model,
+                "quality": args.quality,
+                "size": args.size,
+                "category": (row.get("category") or "general").strip() or "general",
+            }
 
         jsonl_content = "\n".join(lines)
         jsonl_bytes = jsonl_content.encode("utf-8")
@@ -797,30 +933,34 @@ def run_batch(args, char: dict, variations: list[dict]):
         )
         print(f"  Chunk {ci + 1}/{len(chunks)}: Uploaded {len(chunk)} jobs (file {uploaded.id})")
 
-        batch = client.batches.create(
-            input_file_id=uploaded.id,
-            endpoint="/v1/images/generations",
-            completion_window="24h",
-            metadata={"character": char["name"], "chunk": str(ci)},
-        )
-        batch_ids.append(batch.id)
-        print(f"  Chunk {ci + 1}/{len(chunks)}: Batch submitted — {batch.id}")
+        file_id = uploaded.id
+        manifest.remember_batch_submission(file_id, pending_rows)
+        try:
+            batch = create_batch(
+                input_file_id=file_id,
+                endpoint=BATCH_IMAGE_ENDPOINT,
+                completion_window="24h",
+                metadata={"character": char["name"], "chunk": str(ci)},
+            )
+        except APIStatusError as exc:
+            if exc.status_code in (400, 401, 403, 404, 422) or (
+                exc.status_code == 429 and exc.code in BATCH_REFUSAL_429_CODES
+            ):
+                manifest.discard_batch_submission(file_id)
+            raise
+        batch_id = batch.id
+        try:
+            manifest.record_batch(file_id, batch_id)
+        except Exception:
+            # The durable input still holds the original rows if this write fails.
+            with contextlib.suppress(OSError):
+                print(f"Accepted Batch {batch_id} for input {file_id}; the local acknowledgement failed. "
+                      f"Use batch-status --batch-id {batch_id} with the same output folder.",
+                      file=sys.stderr, flush=True)
+            raise
+        print(f"  Chunk {ci + 1}/{len(chunks)}: Batch submitted - {batch_id}", flush=True)
+        batch_ids.append(batch_id)
 
-        for idx, row, prompt, ph in chunk:
-            custom_id = make_custom_id(char["name"], row, idx)
-            key = f"pending_{custom_id}"
-            manifest.add(key, {
-                "custom_id": custom_id,
-                "prompt_hash": ph,
-                "model": args.model,
-                "quality": args.quality,
-                "size": args.size,
-                "batch_id": batch.id,
-                "category": (row.get("category") or "general").strip() or "general",
-                "status": "pending",
-            })
-
-    manifest.add_batch_ids(batch_ids)
     print(f"\nAll batches submitted. IDs: {', '.join(batch_ids)}")
     print(f"Check status with:\n  python batch_image_generator.py batch-status --character {args.character} --variations {args.variations}")
 
@@ -878,26 +1018,41 @@ def save_batch_results(jsonl_text: str, manifest: "Manifest", output_dir: Path,
     return downloaded
 
 
-def run_batch_status(args, char: dict, variations: list[dict]):
+def run_batch_status(args, char: dict, variations: list[dict], *,
+                     resolve_input: str | None = None, confirm_unaccepted: bool = False):
     from openai import OpenAI
-    client = OpenAI(api_key=load_api_key())
 
     output_dir = Path(args.output)
     manifest = Manifest(output_dir)
+    if resolve_input and resolve_input not in manifest.batch_submissions():
+        print(f"Input {resolve_input} has no unresolved hold in this output folder.")
+        return
+    client = OpenAI(api_key=load_api_key())
 
     batch_ids = []
-    if args.batch_id:
+    if resolve_input:
+        batch_id = resolve_batch_input(client, manifest, resolve_input, confirm_unaccepted)
+        if batch_id is None:
+            return
+        batch_ids = [batch_id]
+    elif args.batch_id:
         batch_ids = [args.batch_id]
     else:
-        batch_ids = manifest.get_pending_batches()
+        recover_batch_submissions(client, manifest)
+        # Terminal handling removes IDs from the manifest during this pass.
+        batch_ids = list(manifest.get_pending_batches())
         if not batch_ids:
-            print("No pending batches found in manifest. Use --batch-id to specify one.")
+            if not manifest.batch_submissions():
+                print("No pending batches found in manifest. Use --batch-id to specify one.")
             return
 
     print(f"Checking {len(batch_ids)} batch(es)...\n")
 
     for bid in batch_ids:
         batch = client.batches.retrieve(bid)
+        input_id = getattr(batch, "input_file_id", None)
+        if input_id in manifest.batch_submissions() and batch.endpoint == BATCH_IMAGE_ENDPOINT:
+            manifest.record_batch(input_id, bid)
         print(f"  Batch {bid}: {batch.status}")
         print(f"    Total: {batch.request_counts.total} | "
               f"Completed: {batch.request_counts.completed} | "
@@ -1005,7 +1160,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # batch-status
     bs = sub.add_parser("batch-status", parents=[shared], help="Check/download batch results")
-    bs.add_argument("--batch-id", help="Specific batch ID (otherwise checks all pending)")
+    status_target = bs.add_mutually_exclusive_group()
+    status_target.add_argument("--batch-id", help="Specific batch ID (otherwise checks all pending)")
+    status_target.add_argument("--resolve-input", metavar="FILE_ID", help="Check a single held input for an accepted Batch")
+    bs.add_argument("--confirm-unaccepted", action="store_true",
+                    help="Release the selected hold after OpenAI confirms it was never accepted")
 
     return p
 
@@ -1013,6 +1172,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if args.command == "batch-status" and args.confirm_unaccepted and not args.resolve_input:
+        parser.error("--confirm-unaccepted requires --resolve-input FILE_ID")
 
     char = load_character(args.character)
     variations = load_variations(args.variations)
@@ -1030,7 +1191,8 @@ def main():
     elif args.command == "batch":
         run_batch(args, char, variations)
     elif args.command == "batch-status":
-        run_batch_status(args, char, variations)
+        run_batch_status(args, char, variations,
+                         resolve_input=args.resolve_input, confirm_unaccepted=args.confirm_unaccepted)
 
 
 if __name__ == "__main__":

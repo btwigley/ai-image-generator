@@ -5,12 +5,15 @@ every file goes to a pytest tmp_path.
 """
 
 import base64
+import io
 import json
 import sys
 import threading
 import types
 from pathlib import Path
 
+import httpx
+import openai
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +51,9 @@ def _fake_openai(monkeypatch, on_call=None):
             calls.append(params)
             if on_call:
                 on_call()
-            return types.SimpleNamespace(data=[types.SimpleNamespace(b64_json=PNG_B64)])
+            return types.SimpleNamespace(
+                data=[types.SimpleNamespace(b64_json=PNG_B64) for _ in range(params.get("n", 1))]
+            )
 
         edit = generate
 
@@ -107,6 +112,60 @@ def test_save_image_never_overwrites_an_existing_file(tmp_path):
     assert first.read_bytes() == b"earlier paid result"
     assert big.file_index_of(second) == 2
 
+
+# ── AIG-01: stale receipts allow a new generation ──────────────
+
+@pytest.mark.parametrize(("num_images", "delete_in_gallery"), [(1, True), (2, False)])
+def test_missing_image_can_be_regenerated(out, monkeypatch, num_images, delete_in_gallery):
+    calls = _fake_openai(monkeypatch)
+    monkeypatch.setattr(webapp, "REFS_DIR", out / "refs")
+    finished = threading.Event()
+    worker = webapp._generation_worker
+
+    def notify_on_finish(*args):
+        try:
+            worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(webapp, "_generation_worker", notify_on_finish)
+    client = webapp.app.test_client()
+    request_data = {
+        "character": CHAR,
+        "variations": [_row("sorting small bolts")],
+        "settings": {"model": "gpt-image-1", "format": "png", "n": num_images},
+    }
+
+    def generate():
+        finished.clear()
+        response = client.post("/api/generate", json=request_data)
+        assert response.status_code == 200
+        assert finished.wait(timeout=3)
+        info = client.get(f"/api/generate/{response.json['job_id']}").json
+        assert info["status"] == "completed"
+        return info["completed"]
+
+    assert generate() == 1
+    original = client.get("/api/gallery/audit").json
+    assert len(original) == num_images
+    assert generate() == 0
+    assert len(calls) == 1
+
+    missing = original[0]["path"]
+    if delete_in_gallery:
+        deletion = client.post("/api/gallery/audit/delete", json={"paths": [missing]})
+        assert deletion.json["deleted"] == 1
+    else:
+        (out / missing).unlink()
+    assert len(client.get("/api/gallery/audit").json) == num_images - 1
+
+    assert generate() == 1
+    assert len(calls) == 2
+    regenerated = client.get("/api/gallery/audit").json
+    assert len(regenerated) == 2 * num_images - 1
+    assert missing not in {image["path"] for image in regenerated}
+    assert generate() == 0
+    assert len(calls) == 2
 
 # ── OPEN_SOURCE-04: cancel does not deadlock ─────────────────────
 
@@ -191,7 +250,10 @@ def test_an_unusable_folder_name_fails_before_any_paid_call(out, monkeypatch, na
 
 def test_two_manifest_writers_merge_instead_of_overwriting(tmp_path):
     first, second = big.Manifest(tmp_path), big.Manifest(tmp_path)   # both loaded before either saves
-    first.add("a_0001", {"filename": "a/x/a_0001.png", "prompt_hash": "h1"})
+    (tmp_path / "a" / "x").mkdir(parents=True)
+    (tmp_path / "a" / "x" / "a_0001.png").write_bytes(b"first image")
+    (tmp_path / "a" / "x" / "a_0002.png").write_bytes(b"second image")
+    first.add("a_0001", {"filename": "a\\x\\a_0001.png", "prompt_hash": "h1"})
     second.add("a_0002", {"filename": "a/x/a_0002.png", "prompt_hash": "h2"})
     second.add_batch_ids(["b2"])
     first.add_batch_ids(["b1"])
@@ -390,6 +452,127 @@ def test_untracked_pending_rows_do_not_block_a_rerun(tmp_path):
     m = big.Manifest(tmp_path)
     m.add("pending_x", {"prompt_hash": "h", "batch_id": "gone", "status": "pending"})
     assert not m.has_hash("h")
+
+
+# ── AIG-03: every accepted chunk remains recoverable ────────────
+
+@pytest.mark.parametrize("failure_stage", ["upload", "create"])
+def test_interrupted_submission_keeps_accepted_chunks(tmp_path, monkeypatch, failure_stage):
+    out_dir = tmp_path / "output"
+    character = tmp_path / "audit.json"
+    character.write_text(json.dumps(CHAR), encoding="utf-8")
+    variations = tmp_path / "variations.csv"
+    scenes = ["sorting bolts", "tying scarves", "folding maps"]
+    variations.write_text(
+        "scene,outfit,category\n" + "".join(f"{scene},a red scarf,morning\n" for scene in scenes),
+        encoding="utf-8",
+    )
+    earlier = big.Manifest(out_dir)
+    prior_row = {
+        "custom_id": "audit_morning_0099", "prompt_hash": "earlier_hash",
+        "batch_id": "batch_prior", "category": "morning", "status": "pending",
+    }
+    earlier.add("pending_audit_morning_0099", prior_row)
+    earlier.add_batch_ids(["batch_prior"])
+
+    uploads = {}
+    submissions = {}
+    status_lookups = []
+    upload_attempts = 0
+    finish = False
+
+    def upload(file, purpose):
+        nonlocal upload_attempts
+        upload_attempts += 1
+        if upload_attempts == 3 and failure_stage == "upload":
+            raise TimeoutError("synthetic upload failure")
+        assert purpose == "batch"
+        file_id = f"file_{upload_attempts}"
+        uploads[file_id] = [json.loads(line) for line in file[1].read().splitlines()]
+        return _Batch(id=file_id)
+
+    def create(input_file_id, endpoint, completion_window, metadata):
+        if input_file_id == "file_3" and failure_stage == "create":
+            request = httpx.Request("POST", "https://fixture.invalid/v1/batches")
+            response = httpx.Response(400, request=request)
+            raise openai.BadRequestError("synthetic create failure", response=response, body=None)
+        assert endpoint == "/v1/images/generations"
+        assert completion_window == "24h"
+        batch_id = f"batch_{len(submissions) + 1}"
+        submissions[batch_id] = uploads[input_file_id]
+        return _Batch(id=batch_id)
+
+    def retrieve(batch_id):
+        status_lookups.append(batch_id)
+        completed = finish and batch_id in submissions
+        return _Batch(
+            status="completed" if completed else "in_progress",
+            in_progress_at=None,
+            output_file_id=batch_id if completed else None,
+            request_counts=_Batch(total=1, completed=int(completed), failed=0),
+        )
+
+    def content(batch_id):
+        return _Batch(text="\n".join(
+            json.dumps({
+                "custom_id": row["custom_id"],
+                "response": {"body": {"data": [{"b64_json": PNG_B64}]}},
+            })
+            for row in submissions[batch_id]
+        ))
+
+    client = types.SimpleNamespace(
+        files=types.SimpleNamespace(create=upload, content=content),
+        batches=types.SimpleNamespace(create=create, retrieve=retrieve),
+    )
+    def paid_client(*, max_retries):
+        assert max_retries == 0
+        return client
+
+    client.with_options = paid_client
+    monkeypatch.setattr(openai, "OpenAI", lambda api_key: client)
+    monkeypatch.setattr(big, "load_api_key", lambda: "test-key")
+
+    def cli(command, *flags):
+        monkeypatch.setattr(sys, "argv", [
+            "batch_image_generator.py", command, "-c", str(character), "-v", str(variations),
+            "--output", str(out_dir), "--format", "png", *flags,
+        ])
+        big.main()
+
+    failure = TimeoutError if failure_stage == "upload" else openai.BadRequestError
+    with pytest.raises(failure, match=f"synthetic {failure_stage} failure"):
+        cli("batch", "--chunk-size", "1", "--yes")
+
+    known = ["batch_prior", "batch_1", "batch_2"]
+    assert list(submissions) == ["batch_1", "batch_2"]
+    after_failure = big.Manifest(out_dir)
+
+    cli("batch-status")
+    cli("batch", "--chunk-size", "1", "--yes")
+    new_custom_ids = [
+        row["custom_id"]
+        for rows in list(submissions.values())[2:]
+        for row in rows
+    ]
+    assert (after_failure.get_pending_batches(), status_lookups, new_custom_ids) == (
+        known, known, ["audit_morning_0002"],
+    )
+
+    finish = True
+    status_lookups.clear()
+    cli("batch-status")
+    assert status_lookups == [*known, "batch_3"]
+    final = big.Manifest(out_dir)
+    assert final.get_pending_batches() == ["batch_prior"]
+    assert final.data["pending_audit_morning_0099"] == prior_row
+    saved = [entry for entry in final.data.values() if entry.get("filename")]
+    assert len(saved) == 3
+    assert {entry["prompt_hash"] for entry in saved} == {
+        big.prompt_hash(big.build_prompt(CHAR, _row(scene))) for scene in scenes
+    }
+    assert all((out_dir / entry["filename"]).read_bytes() == base64.b64decode(PNG_B64)
+               for entry in saved)
 
 
 # ── OPEN_SOURCE-25: the character's style reaches the prompt ─────
