@@ -205,6 +205,49 @@ def test_batch_settings_identity_survives_import_and_is_reused_by_parallel(cli_f
     assert [call["model"] for call in calls] == ["gpt-image-1.5"]
 
 
+def test_parallel_reuses_a_legacy_result_with_unrecorded_compression_and_moderation(cli_fixture, monkeypatch, capsys):
+    fixture = cli_fixture
+    path = big.save_image(png("legacy result"), fixture.output, CHAR["name"], "morning", 1, "webp")
+    big.Manifest(fixture.output).add(big.manifest_key(fixture.output, path), {
+        "filename": str(path.relative_to(fixture.output)),
+        "prompt_hash": big.prompt_hash(big.build_prompt(CHAR, row("sorting blocks"))),
+        "model": "gpt-image-1", "quality": "medium", "size": "1024x1536",
+    })
+    calls = []
+
+    async def generate(**params):
+        calls.append(params)
+        return types.SimpleNamespace(data=[types.SimpleNamespace(b64_json=png("new result"))])
+
+    sdk = types.SimpleNamespace(images=types.SimpleNamespace(generate=generate))
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(AsyncOpenAI=lambda api_key: sdk))
+    fixture.run("parallel", "--format", "webp", "--compression", "70", "--moderation", "auto", "--yes")
+    assert not calls
+    assert "Some options were not recorded" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unsettled_batch_rows_use_the_recorded_identity(tmp_path, legacy):
+    manifest = big.Manifest(tmp_path)
+    variation = row("sorting blocks")
+    ph = big.prompt_hash(big.build_prompt(CHAR, variation))
+    first = big.GenerationOptions("gpt-image-1", "medium", "1024x1536", "png", 90, "low")
+    second = big.GenerationOptions("gpt-image-1.5", "medium", "1024x1536", "png", 90, "low")
+    key = first.keys(ph, CHAR["name"], variation)
+    other_key = second.keys(ph, CHAR["name"], variation)
+    recorded = {"prompt_hash": ph}
+    if not legacy:
+        recorded["request_key"] = key[0]
+
+    manifest.remember_batch_submission("file_id", {"row": recorded})
+    assert manifest.row_status(ph, 1, request_keys=key, options=first) == "held"
+    assert manifest.row_status(ph, 1, request_keys=other_key, options=second) == ("held" if legacy else None)
+
+    manifest.record_batch("file_id", "batch_id")
+    assert manifest.row_status(ph, 1, request_keys=key, options=first) == "pending"
+    assert manifest.row_status(ph, 1, request_keys=other_key, options=second) == ("pending" if legacy else None)
+
+
 def test_terminal_import_keeps_same_custom_id_in_another_batch_separate(cli_fixture, batch_sdk):
     fixture = cli_fixture
     fixture.write_rows("reading a map")

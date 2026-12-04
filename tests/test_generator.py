@@ -238,6 +238,113 @@ def test_web_reuses_a_compatible_legacy_result_but_respects_a_changed_model(out,
     assert path.read_bytes() == base64.b64decode(PNG_B64)
 
 
+def test_web_reuses_a_legacy_result_with_unrecorded_reference_options(out, monkeypatch):
+    row = _row("sorting small bolts")
+    reference = out / "refs" / "audit" / "fixture.png"
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(base64.b64decode(PNG_B64))
+    path = big.save_image(PNG_B64, out, CHAR["name"], "morning", 1, "webp")
+    big.Manifest(out).add(big.manifest_key(out, path), {
+        "filename": str(path.relative_to(out)),
+        "prompt_hash": big.prompt_hash(big.build_prompt(CHAR, row)),
+        "model": "gpt-image-1", "quality": "medium", "size": "1024x1536",
+    })
+    calls = _fake_openai(monkeypatch)
+    options = {"model": "gpt-image-1", "format": "webp", "compression": 70, "moderation": "auto"}
+    _new_job("abcd0004")
+    webapp._generation_worker("abcd0004", dict(CHAR), [row], options, [str(reference)])
+    assert not calls
+    job = webapp._jobs["abcd0004"]
+    assert job["status"] == "completed" and job["total"] == 0
+    assert any("Some options were not recorded" in line for line in job["log"])
+
+
+def test_legacy_flux_webp_request_reuses_the_jpeg_it_previously_saved(out, monkeypatch):
+    row = _row("sorting small bolts")
+    path = big.save_image(base64.b64encode(bytes.fromhex("ffd8ff") + b"old result").decode(),
+                          out, CHAR["name"], "morning", 1, "jpeg")
+    big.Manifest(out).add(big.manifest_key(out, path), {
+        "filename": str(path.relative_to(out)),
+        "prompt_hash": big.prompt_hash(big.build_prompt(CHAR, row)),
+        "model": "flux-dev", "quality": "medium", "size": "1024x1536",
+    })
+    attempts = []
+
+    def generate(**params):
+        attempts.append(params)
+        return [], "jpeg"
+
+    monkeypatch.setenv("FAL_KEY", "fixture-only")
+    monkeypatch.setattr(webapp, "generate_fal", generate)
+    _new_job("abcd0003")
+    webapp._generation_worker("abcd0003", dict(CHAR), [row], {"model": "flux-dev", "format": "webp"}, [])
+    assert not attempts
+    assert webapp._jobs["abcd0003"]["status"] == "completed"
+
+
+def test_web_flux_key_matches_the_effective_format_and_size(out, monkeypatch):
+    requests = []
+
+    def generate(**params):
+        requests.append(params)
+        return ["synthetic result"], big.fal_output_format(params["model"], params["fmt"])
+
+    monkeypatch.setenv("FAL_KEY", "fixture-only")
+    monkeypatch.setattr(webapp, "generate_fal", generate)
+    monkeypatch.setattr(webapp, "save_image_from_url", lambda _url, *args: big.save_image(PNG_B64, *args))
+    rows = [_row("sorting blocks")]
+    settings = {"model": "flux-dev", "format": "webp", "size": "auto", "quality": "high"}
+    _new_job("bbbb0010")
+    webapp._generation_worker("bbbb0010", dict(CHAR), rows, settings, [])
+    assert len(requests) == 1
+
+    equivalent = {**settings, "format": "jpeg", "size": "1024x1024", "quality": "low",
+                  "moderation": "auto", "compression": 70}
+    _new_job("bbbb0011")
+    webapp._generation_worker("bbbb0011", dict(CHAR), rows, equivalent, [])
+    assert len(requests) == 1
+
+    _new_job("bbbb0012")
+    webapp._generation_worker("bbbb0012", dict(CHAR), rows, {**settings, "size": "1536x1024"}, [])
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_reference_request_uses_moderation_and_compression_only_on_fallback(out, tmp_path, monkeypatch, fallback):
+    attempts = []
+    mock_returns = types.SimpleNamespace(data=[types.SimpleNamespace(b64_json=PNG_B64)])
+
+    def edit(**_params):
+        attempts.append("edit")
+        if fallback:
+            raise ValueError("synthetic moderation refusal")
+        return mock_returns
+
+    def generate(**params):
+        attempts.append(("fallback", params["output_compression"], params["moderation"]))
+        return mock_returns
+
+    sdk = types.SimpleNamespace(images=types.SimpleNamespace(edit=edit, generate=generate))
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=lambda api_key: sdk))
+    ref = tmp_path / "synthetic-ref.png"
+    ref.write_bytes(base64.b64decode(PNG_B64))
+    settings = {"model": "gpt-image-1", "format": "webp", "compression": 80, "moderation": "low"}
+    rows = [_row("sorting blocks")]
+    _new_job("bbbb0013")
+    webapp._generation_worker("bbbb0013", dict(CHAR), rows, settings, [str(ref)])
+
+    new_settings = {**settings, "compression": 50, "moderation": "auto"}
+    _new_job("bbbb0014")
+    webapp._generation_worker("bbbb0014", dict(CHAR), rows, new_settings, [str(ref)])
+    _new_job("bbbb0015")
+    webapp._generation_worker("bbbb0015", dict(CHAR), rows, new_settings, [str(ref)])
+
+    if fallback:
+        assert attempts == ["edit", ("fallback", 80, "low"), "edit", ("fallback", 50, "auto")]
+    else:
+        assert attempts == ["edit"]
+
+
 # ── OPEN_SOURCE-04: cancel does not deadlock ─────────────────────
 
 def test_cancel_lets_the_worker_exit_and_frees_the_lock(out, monkeypatch):
@@ -253,6 +360,44 @@ def test_cancel_lets_the_worker_exit_and_frees_the_lock(out, monkeypatch):
     assert webapp._jobs_lock.acquire(timeout=1)
     webapp._jobs_lock.release()
     assert webapp._jobs["bbbb0001"]["status"] == "cancelled"
+
+
+def test_cancelling_a_queued_web_job_never_reads_provider_configuration(out, monkeypatch):
+    queued = threading.Event()
+    finished = threading.Event()
+    keys_read = []
+    monkeypatch.setattr(webapp, "get_api_key", lambda *_args: keys_read.append("asked"))
+
+    def notify_queued(folder, on_wait):
+        def on_contention():
+            on_wait()
+            queued.set()
+        return big.output_folder_lock(folder, on_wait=on_contention)
+
+    worker = webapp._generation_worker
+
+    def notify_finished(*args):
+        try:
+            worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(webapp, "output_folder_lock", notify_queued)
+    monkeypatch.setattr(webapp, "_generation_worker", notify_finished)
+    client = webapp.app.test_client()
+    with big.output_folder_lock(out):
+        response = client.post("/api/generate", json={
+            "character": CHAR, "variations": [_row("sorting blocks")],
+        })
+        assert response.status_code == 200
+        job_id = response.json["job_id"]
+        assert queued.wait(timeout=3)
+        assert client.get(f"/api/generate/{job_id}").json["status"] == "queued"
+        assert client.post(f"/api/generate/{job_id}/cancel").status_code == 200
+
+    assert finished.wait(timeout=3)
+    assert client.get(f"/api/generate/{job_id}").json["status"] == "cancelled"
+    assert not keys_read
 
 
 # ── OPEN_SOURCE-10: output boundary ──────────────────────────────

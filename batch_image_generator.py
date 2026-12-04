@@ -280,6 +280,10 @@ def prompt_hash(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
 
 
+def row_category(row: dict) -> str:
+    return (row.get("category") or "general").strip() or "general"
+
+
 @dataclass(frozen=True)
 class GenerationOptions:
     model: str
@@ -290,25 +294,48 @@ class GenerationOptions:
     moderation: str
     references: tuple[str, ...] = ()
 
-    def key(self, ph: str, char_name: str, category: str) -> str:
-        compression = self.compression if self.format in ("webp", "jpeg") else None
-        fields = [ph, char_name, category, self.model, self.quality, self.size,
-                  self.format, compression, self.moderation, self.references]
+    def keys(self, ph: str, char_name: str, row: dict) -> tuple[str, ...]:
+        """The usual request, and the possible Generate fallback for a reference edit."""
+        destination = [ph, char_name, row_category(row), self.model]
+        if is_fal_model(self.model):
+            size = FAL_SIZE_MAP.get(self.size, {"width": 1024, "height": 1024})
+            return (self._digest(destination + ["fal", size, fal_output_format(self.model, self.format)]),)
+
+        image = [self.quality, self.size, self.format]
+        compression = (self.compression or None) if self.format in ("webp", "jpeg") else None
+        generate = [compression, self.moderation]
+        if self.references:
+            return (
+                self._digest(destination + ["edit", image, self.references]),
+                self._digest(destination + ["edit_fallback", image, self.references, generate]),
+            )
+        return (self._digest(destination + ["generate", image, generate]),)
+
+    @staticmethod
+    def _digest(fields: list) -> str:
         return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     def matches_legacy_result(self, entry: dict) -> bool:
-        # Old results record model, quality and size, but not compression,
-        # moderation or reference contents. Preserve the ordinary no-reference
-        # defaults. Old Batch output may use a different encoding from the request.
-        if self.references or self.moderation != "low":
-            return False
-        if self.format in ("webp", "jpeg") and self.compression != 90:
-            return False
+        # Old results did not record compression, moderation or references.
+        # Reuse an intact result unless its recorded settings disagree.
+        # Old Batch output may use a different encoding from the request.
+        using_fal = is_fal_model(self.model)
         for field in ("model", "quality", "size"):
-            if entry.get(field, getattr(self, field)) != getattr(self, field):
+            recorded = entry.get(field)
+            if recorded is None:
+                continue
+            requested = getattr(self, field)
+            if using_fal and field == "quality":
+                continue
+            if using_fal and field == "size":
+                default_size = {"width": 1024, "height": 1024}
+                if FAL_SIZE_MAP.get(recorded, default_size) == FAL_SIZE_MAP.get(requested, default_size):
+                    continue
+            if recorded != requested:
                 return False
         actual = Path(entry["filename"]).suffix.lower().lstrip(".").replace("jpg", "jpeg")
-        return bool(entry.get("batch_id")) or actual == self.format
+        expected = fal_output_format(self.model, self.format) if using_fal else self.format
+        return bool(entry.get("batch_id")) or actual == expected
 
 
 def cli_generation_options(args) -> GenerationOptions:
@@ -317,8 +344,7 @@ def cli_generation_options(args) -> GenerationOptions:
 
 
 def make_custom_id(char_name: str, row: dict, idx: int, img_n: int = 0) -> str:
-    cat = row.get("category", "general").strip() or "general"
-    base = f"{char_name}_{cat}_{idx:04d}"
+    base = f"{char_name}_{row_category(row)}_{idx:04d}"
     if img_n > 0:
         base += f"_{img_n}"
     return base
@@ -364,6 +390,7 @@ def display_cost(args, total_images: int):
 @contextlib.contextmanager
 def output_folder_lock(output_dir: Path, on_wait=None):
     """Hold the operating-system file lock for generation or Batch work in this folder."""
+    # Keep the historical filename so older Batch importers still coordinate.
     lock = Path(output_dir) / ".batch-import.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     # Do not remove the file. Waiting processes may already have open handles.
@@ -389,9 +416,13 @@ def output_folder_lock(output_dir: Path, on_wait=None):
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
-                if not waiting and on_wait is not None:
-                    on_wait()
-                waiting = True
+                if not waiting:
+                    if on_wait is None:
+                        with contextlib.suppress(OSError):
+                            print("Waiting for another run using this output folder...", file=sys.stderr, flush=True)
+                    else:
+                        on_wait()
+                    waiting = True
                 time.sleep(0.05)
         yield
 
@@ -459,34 +490,41 @@ class Manifest:
         """Whether a saved result or Batch submission already covers this row."""
         return self.row_status(ph, required_images) is not None
 
-    def row_status(self, ph: str, required_images: int, *, request_key: str | None = None,
+    def row_status(self, ph: str, required_images: int, *, request_keys: tuple[str, ...] = (),
                    options: GenerationOptions | None = None) -> str | None:
         """Describe why a row can be skipped or return None when it is eligible."""
-        if self.is_batch_held(ph, request_key):
+        if self.is_batch_held(ph, request_keys):
             return "held"
         active = set(self.get_pending_batches())
         saved_paths = set()
+        legacy_paths = set()
         for key, entry in self.data.items():
             if key == "_meta" or not isinstance(entry, dict):
                 continue
             if entry.get("prompt_hash") != ph:
                 continue
             known_key = entry.get("request_key")
-            if request_key is not None and known_key is not None and known_key != request_key:
+            if request_keys and known_key is not None and known_key not in request_keys:
                 continue
             # An unsettled pre-upgrade Batch had no settings identity. Keep it
             # covered until its accepted provider work or hold is resolved.
             if entry.get("status") == "pending" and entry.get("batch_id") in active:
                 return "pending"
             filename = entry.get("filename")
-            if filename and not entry.get("partial"):
-                if known_key is None and options is not None and not options.matches_legacy_result(entry):
-                    continue
-                path = self.path.parent / filename.replace("\\", "/")
-                if path.is_file():
-                    saved_paths.add(path)
-                    if len(saved_paths) >= required_images:
-                        return "saved"
+            if not filename or entry.get("partial"):
+                continue
+            path = self.path.parent / filename.replace("\\", "/")
+            if not path.is_file():
+                continue
+            if known_key is None and options is not None:
+                if options.matches_legacy_result(entry):
+                    legacy_paths.add(path)
+            else:
+                saved_paths.add(path)
+                if len(saved_paths) >= required_images:
+                    return "saved"
+        if legacy_paths and len(saved_paths | legacy_paths) >= required_images:
+            return "legacy_saved"
         return None
 
     def release_pending(self, batch_id: str) -> int:
@@ -540,10 +578,10 @@ class Manifest:
     def batch_submissions(self) -> dict[str, dict]:
         return self.data.get("_meta", {}).get("batch_submissions", {})
 
-    def is_batch_held(self, ph: str, request_key: str | None = None) -> bool:
+    def is_batch_held(self, ph: str, request_keys: tuple[str, ...] = ()) -> bool:
         return any(
             row["prompt_hash"] == ph
-            and (request_key is None or row.get("request_key") in (None, request_key))
+            and (not request_keys or row.get("request_key") is None or row["request_key"] in request_keys)
             for rows in self.batch_submissions().values()
             for row in rows.values()
         )
@@ -852,16 +890,18 @@ async def _run_parallel(args, char: dict, variations: list[dict], output_dir: Pa
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        category = (row.get("category") or "general").strip() or "general"
-        request_key = options.key(ph, char["name"], category)
-        status = manifest.row_status(ph, args.n, request_key=request_key, options=options)
+        request_keys = options.keys(ph, char["name"], row)
+        status = manifest.row_status(ph, args.n, request_keys=request_keys, options=options)
         if status:
             if status == "held":
                 print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
+            elif status == "legacy_saved":
+                print(f"  Row {i + 1}: Reusing existing images with compatible legacy settings. "
+                      "Some options were not recorded.")
             else:
                 print(f"  Skipping row {i + 1} (already generated or tracked by a batch)")
             continue
-        prompts_and_meta.append((i, row, prompt, ph, request_key))
+        prompts_and_meta.append((i, row, prompt, ph, request_keys[0]))
 
     if not prompts_and_meta:
         print("No rows are eligible for generation.")
@@ -1048,16 +1088,18 @@ def _run_batch(args, char: dict, variations: list[dict], output_dir: Path):
     for i, row in enumerate(variations):
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        category = (row.get("category") or "general").strip() or "general"
-        request_key = options.key(ph, char["name"], category)
-        status = manifest.row_status(ph, args.n, request_key=request_key, options=options)
+        request_keys = options.keys(ph, char["name"], row)
+        status = manifest.row_status(ph, args.n, request_keys=request_keys, options=options)
         if status:
             if status == "held":
                 print(f"  Row {i + 1} is on hold from an unresolved Batch submission. Run batch-status.")
+            elif status == "legacy_saved":
+                print(f"  Row {i + 1}: Reusing existing images with compatible legacy settings. "
+                      "Some options were not recorded.")
             else:
                 print(f"  Skipping row {i + 1} (saved or covered by a batch)")
             continue
-        jobs.append((i, row, prompt, ph, request_key))
+        jobs.append((i, row, prompt, ph, request_keys[0]))
 
     if not jobs:
         if not manifest.batch_submissions():
@@ -1109,7 +1151,7 @@ def _run_batch(args, char: dict, variations: list[dict], output_dir: Path):
                 "model": args.model,
                 "quality": args.quality,
                 "size": args.size,
-                "category": (row.get("category") or "general").strip() or "general",
+                "category": row_category(row),
             }
 
         jsonl_content = "\n".join(lines)
@@ -1193,7 +1235,7 @@ def _batch_receipts(entries):
 
 def save_batch_results(jsonl_text: str, manifest: "Manifest", output_dir: Path,
                        char_name: str, batch_id: str, args) -> int:
-    """Save only unsettled results. Caller holds this store's batch import lock."""
+    """Save only unsettled results while the caller holds the output-folder lock."""
     file_counter = manifest.next_index()
     downloaded = 0
     outputs = {}

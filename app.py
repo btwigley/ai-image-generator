@@ -31,7 +31,7 @@ from batch_image_generator import (
     FAL_MODELS, MAX_RETRIES, BACKOFF_BASE, TOKEN_COUNTS,
     GenerationOptions, Manifest, build_prompt, estimate_cost, generate_fal, is_fal_model,
     make_custom_id, output_folder_lock, prompt_hash, save_image, save_image_from_url,
-    file_index_of, manifest_key, safe_path_part,
+    file_index_of, manifest_key, row_category, safe_path_part,
 )
 
 app = Flask(__name__)
@@ -462,7 +462,7 @@ def _generation_worker(job_id: str, char: dict, variations: list[dict],
         with _jobs_lock:
             if job_id in _jobs:
                 _jobs[job_id]["status"] = "queued"
-                _jobs[job_id]["log"].append("Waiting for the running job to finish")
+                _jobs[job_id]["log"].append("Waiting for another run using this output folder.")
 
     try:
         with output_folder_lock(DEFAULT_OUTPUT_DIR, on_wait=mark_queued):
@@ -552,6 +552,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
     jobs_to_run = []
     skipped_categories = []
     held_rows = 0
+    legacy_rows = 0
     for i, row in list(valid_rows):
         try:
             safe_path_part(row.get("category") or "")
@@ -560,14 +561,15 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             continue
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        category = (row.get("category") or "general").strip() or "general"
-        request_key = options.key(ph, char_name, category)
-        status = manifest.row_status(ph, n_per_row, request_key=request_key, options=options)
+        request_keys = options.keys(ph, char_name, row)
+        status = manifest.row_status(ph, n_per_row, request_keys=request_keys, options=options)
         if status:
             if status == "held":
                 held_rows += 1
+            elif status == "legacy_saved":
+                legacy_rows += 1
             continue
-        jobs_to_run.append((i, row, prompt, ph, request_key))
+        jobs_to_run.append((i, row, prompt, ph, request_keys))
 
     total = len(jobs_to_run)
     hold_message = (
@@ -580,6 +582,11 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
         job = _jobs[job_id]
         job["total"] = total
         job["status"] = "running" if total else "completed"
+        if legacy_rows:
+            job["log"].append(
+                f"Reusing existing images for {legacy_rows} row(s) with compatible legacy settings. "
+                "Some options were not recorded."
+            )
         if held_rows:
             if total:
                 job["log"].append(hold_message)
@@ -601,14 +608,14 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
     ref_info = f", refs={len(ref_paths)}, mode=edit" if use_refs else ", refs=off, mode=generate"
     print(f"[GEN] Starting {total} images for '{char_name}' (model={provider_label}, size={size}{ref_info})")
 
-    for idx, row, prompt, ph, request_key in jobs_to_run:
+    for idx, row, prompt, ph, request_keys in jobs_to_run:
         with _jobs_lock:
             if job_id not in _jobs or _jobs[job_id].get("cancelled"):
                 if job_id in _jobs:
                     _jobs[job_id]["status"] = "cancelled"
                 return
 
-        category = row.get("category", "general")
+        category = row_category(row)
         gen_mode = "fal" if using_fal else ("edit" if use_refs else "generate")
         edit_moderation_fail = False
         results = None          # [("url", url) | ("b64", data), ...] once a paid call succeeds
@@ -724,6 +731,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             file_counter = fid + 1
             saved.append((fid, str(path.relative_to(output_dir)), img_i))
 
+        request_key = request_keys[1] if edit_moderation_fail else request_keys[0]
         # A row counts as generated only when every requested result is saved.
         # Otherwise its saved images are recorded as "partial" (they do not
         # block a rerun) and any unsaved download URL is kept in the manifest.

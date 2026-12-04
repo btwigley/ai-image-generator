@@ -68,7 +68,7 @@ def run_synthetic_web_worker(output):
     assert status["status"] == "completed" and status["completed"] == 1, status
 
 
-def test_web_and_cli_processes_share_output_generation_lock(tmp_path, monkeypatch):
+def test_web_and_cli_processes_share_output_generation_lock(tmp_path, monkeypatch, capsys):
     output = tmp_path / "output"
     character = tmp_path / "character.json"
     character.write_text(json.dumps(CHARACTER), encoding="utf-8")
@@ -115,6 +115,7 @@ def test_web_and_cli_processes_share_output_generation_lock(tmp_path, monkeypatc
         assert not cli_paid.is_set(), "CLI did not recheck the manifest after the web job saved the image"
         assert len(list(output.rglob("*.png"))) == 1
         assert len(generator.Manifest(output).data) == 1
+        assert "Waiting for another run using this output folder" in capsys.readouterr().err
     finally:
         (tmp_path / "release-web").touch()
         try:

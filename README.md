@@ -92,22 +92,24 @@ run is using that folder, the next one waits and then checks which rows still
 need work before it sends anything. Different output folders run independently.
 Use the same version of the tool in every process that shares a folder.
 
-Saved results and new Batch receipts match the prompt, model, image settings
-and reference contents. An unchanged request can reuse files that still exist.
-Changing the model, format, quality, size or the references starts a separate
-result for that row. A request with a higher image count is eligible when the
-folder has fewer matching images. An older result can still be reused with
-compatible recorded settings. Older receipts do not record reference contents,
-so a reference request may generate again after upgrading. Legacy Batch
-results may lack the originally requested format, and legacy pending work stays
-covered until Batch status settles it.
+Saved results and new Batch receipts match the character, category, prompt,
+model, reference contents and options used for the provider call. An unchanged
+request can reuse files that still exist. Changing an effective option starts
+a separate result for that row. A request with a higher image count is eligible when the
+folder has fewer matching images. The tool reuses intact older results when
+their recorded settings match and says when it does so. Older receipts leave
+out compression, moderation and reference contents. To deliberately regenerate
+with those settings, archive the older output first or use a separate CLI
+output folder. New receipts track the exact request settings. Legacy pending
+work stays covered until Batch status settles it.
 
 If submitting stops after an input uploads, run `batch-status` in the same output
 folder. The CLI looks up the saved input file ID and restores the original rows
 when it finds the matching Batch. If you already know the accepted Batch ID,
 use `batch-status --batch-id <id>`. While a submission is unresolved, Batch,
-parallel and web generation skip its rows. To check one held input, use the file
-ID printed by the CLI.
+parallel and web generation skip those rows when their settings match the
+recorded request. Legacy holds still cover every version of the row until they
+settle. To check one held input, use the file ID printed by the CLI.
 
 ```bash
 python batch_image_generator.py batch-status -c char.json -v shots.csv \
