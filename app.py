@@ -11,6 +11,7 @@ Usage:
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -28,8 +29,8 @@ from flask import (Flask, jsonify, render_template, request,
 from batch_image_generator import (
     BATCH_DISCOUNT, CHARACTERS_DIR, COST_PER_TOKEN, DEFAULT_OUTPUT_DIR,
     FAL_MODELS, MAX_RETRIES, BACKOFF_BASE, TOKEN_COUNTS,
-    Manifest, build_prompt, estimate_cost, generate_fal, is_fal_model,
-    make_custom_id, prompt_hash, save_image, save_image_from_url,
+    GenerationOptions, Manifest, build_prompt, estimate_cost, generate_fal, is_fal_model,
+    make_custom_id, output_folder_lock, prompt_hash, save_image, save_image_from_url,
     file_index_of, manifest_key, safe_path_part,
 )
 
@@ -46,10 +47,6 @@ _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
-# Held for a whole generation job, from loading the manifest to its last save:
-# two jobs writing one output folder would otherwise pick the same file index
-# and the later manifest write would drop the other job's entries.
-_output_lock = threading.Lock()
 
 
 def _validate_name(name: str) -> bool:
@@ -460,18 +457,23 @@ def api_estimate():
 
 def _generation_worker(job_id: str, char: dict, variations: list[dict],
                        gen_settings: dict, ref_paths: list[str]):
-    """Run image generation in a background thread, one job at a time."""
+    """Run image generation in a background thread after the shared folder is free."""
+    def mark_queued():
+        with _jobs_lock:
+            if job_id in _jobs:
+                _jobs[job_id]["status"] = "queued"
+                _jobs[job_id]["log"].append("Waiting for the running job to finish")
+
     try:
-        if not _output_lock.acquire(blocking=False):
+        with output_folder_lock(DEFAULT_OUTPUT_DIR, on_wait=mark_queued):
             with _jobs_lock:
-                if job_id in _jobs:
-                    _jobs[job_id]["status"] = "queued"
-                    _jobs[job_id]["log"].append("Waiting for the running job to finish")
-            _output_lock.acquire()
-        try:
+                job = _jobs.get(job_id)
+                if job is None:
+                    return
+                if job.get("cancelled"):
+                    job["status"] = "cancelled"
+                    return
             _generation_worker_inner(job_id, char, variations, gen_settings, ref_paths)
-        finally:
-            _output_lock.release()
     except Exception as e:
         import traceback
         tb = traceback.format_exc()
@@ -496,8 +498,14 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
     compression = gen_settings.get("compression", 90)
     moderation = gen_settings.get("moderation", "low")
     n_per_row = max(1, min(gen_settings.get("n", 1), 4))
-    use_refs = bool(ref_paths) and gen_settings.get("use_references", True)
     using_fal = is_fal_model(model)
+    use_refs = bool(ref_paths) and gen_settings.get("use_references", True) and not using_fal
+    # Keep the bytes used for the key and every edit in this job identical,
+    # even when references are replaced while another row is running.
+    references = [(Path(path).name, Path(path).read_bytes()) for path in ref_paths] if use_refs else []
+    ref_hashes = tuple(f"{Path(name).suffix.lower()}:{hashlib.sha256(data).hexdigest()}"
+                       for name, data in references)
+    options = GenerationOptions(model, quality, size, fmt, compression, moderation, ref_hashes)
 
     if using_fal:
         fal_key = get_api_key("fal")
@@ -552,12 +560,14 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             continue
         prompt = build_prompt(char, row)
         ph = prompt_hash(prompt)
-        status = manifest.row_status(ph, n_per_row)
+        category = (row.get("category") or "general").strip() or "general"
+        request_key = options.key(ph, char_name, category)
+        status = manifest.row_status(ph, n_per_row, request_key=request_key, options=options)
         if status:
             if status == "held":
                 held_rows += 1
             continue
-        jobs_to_run.append((i, row, prompt, ph))
+        jobs_to_run.append((i, row, prompt, ph, request_key))
 
     total = len(jobs_to_run)
     hold_message = (
@@ -591,7 +601,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
     ref_info = f", refs={len(ref_paths)}, mode=edit" if use_refs else ", refs=off, mode=generate"
     print(f"[GEN] Starting {total} images for '{char_name}' (model={provider_label}, size={size}{ref_info})")
 
-    for idx, row, prompt, ph in jobs_to_run:
+    for idx, row, prompt, ph, request_key in jobs_to_run:
         with _jobs_lock:
             if job_id not in _jobs or _jobs[job_id].get("cancelled"):
                 if job_id in _jobs:
@@ -621,11 +631,10 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
                             "Match her exact face, body type, proportions, hair color, "
                             "and skin tone. She must look identical."
                         )
-                        ref_files = [open(rp, "rb") for rp in ref_paths]
                         try:
                             params = {
                                 "model": model,
-                                "image": ref_files,
+                                "image": references,
                                 "prompt": ref_prompt,
                                 "n": n_per_row,
                                 "size": size,
@@ -642,9 +651,6 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
                                 print(f"[GEN]   Error: {str(edit_err)[:150]}")
                             else:
                                 raise edit_err
-                        finally:
-                            for rf in ref_files:
-                                rf.close()
 
                     if not use_refs or edit_moderation_fail:
                         params = {
@@ -728,6 +734,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
                 "custom_id": make_custom_id(char_name, row, idx, img_i),
                 "filename": rel,
                 "prompt_hash": ph,
+                "request_key": request_key,
                 "model": model,
                 "quality": quality,
                 "size": size,
@@ -742,6 +749,7 @@ def _generation_worker_inner(job_id: str, char: dict, variations: list[dict],
             manifest.add(f"unsaved_{char_name}_{idx:04d}_{int(time.time())}", {
                 "custom_id": make_custom_id(char_name, row, idx),
                 "prompt_hash": ph,
+                "request_key": request_key,
                 "status": "unsaved",
                 "urls": unsaved_urls,
                 "model": model,

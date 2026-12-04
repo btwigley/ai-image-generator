@@ -87,6 +87,21 @@ finishes, fails, expires or is cancelled, every image it did produce is saved, a
 that produced none can be generated again by the next run. The file extension comes from the
 returned bytes, so the status command does not need a `--format` flag.
 
+The web app and CLI coordinate generation through the output folder. If another
+run is using that folder, the next one waits and then checks which rows still
+need work before it sends anything. Different output folders run independently.
+Use the same version of the tool in every process that shares a folder.
+
+Saved results and new Batch receipts match the prompt, model, image settings
+and reference contents. An unchanged request can reuse files that still exist.
+Changing the model, format, quality, size or the references starts a separate
+result for that row. A request with a higher image count is eligible when the
+folder has fewer matching images. An older result can still be reused with
+compatible recorded settings. Older receipts do not record reference contents,
+so a reference request may generate again after upgrading. Legacy Batch
+results may lack the originally requested format, and legacy pending work stays
+covered until Batch status settles it.
+
 If submitting stops after an input uploads, run `batch-status` in the same output
 folder. The CLI looks up the saved input file ID and restores the original rows
 when it finds the matching Batch. If you already know the accepted Batch ID,

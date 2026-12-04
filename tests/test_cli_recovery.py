@@ -179,6 +179,32 @@ def test_batch_status_does_not_duplicate_results_after_a_local_failure(cli_fixtu
     assert next(iter(before)).is_file()
 
 
+def test_batch_settings_identity_survives_import_and_is_reused_by_parallel(cli_fixture, batch_sdk, monkeypatch):
+    fixture = cli_fixture
+    fixture.run("batch", "--format", "png", "--yes")
+    tracked = big.Manifest(fixture.output)
+    pending = next(entry for entry in tracked.data.values() if entry.get("status") == "pending")
+    original_key = pending["request_key"]
+
+    fixture.run("batch-status", "--format", "webp")
+    saved = next(entry for entry in big.Manifest(fixture.output).data.values() if entry.get("filename"))
+    assert saved["request_key"] == original_key
+
+    calls = []
+
+    async def generate(**params):
+        calls.append(params)
+        return types.SimpleNamespace(data=[types.SimpleNamespace(b64_json=png("new settings"))])
+
+    sdk = types.SimpleNamespace(images=types.SimpleNamespace(generate=generate))
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(AsyncOpenAI=lambda api_key: sdk))
+    fixture.run("parallel", "--format", "png", "--min-interval", "0", "--yes")
+    assert not calls
+    fixture.run("parallel", "--format", "png", "--model", "gpt-image-1.5", "--min-interval", "0", "--yes")
+    fixture.run("parallel", "--format", "png", "--model", "gpt-image-1.5", "--min-interval", "0", "--yes")
+    assert [call["model"] for call in calls] == ["gpt-image-1.5"]
+
+
 def test_terminal_import_keeps_same_custom_id_in_another_batch_separate(cli_fixture, batch_sdk):
     fixture = cli_fixture
     fixture.write_rows("reading a map")

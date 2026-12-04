@@ -167,6 +167,77 @@ def test_missing_image_can_be_regenerated(out, monkeypatch, num_images, delete_i
     assert generate() == 0
     assert len(calls) == 2
 
+@pytest.mark.parametrize("change", ["model", "format", "reference"])
+def test_web_generation_uses_requested_settings_and_reference_contents(out, monkeypatch, change):
+    calls = _fake_openai(monkeypatch)
+    refs_dir = out / "refs"
+    monkeypatch.setattr(webapp, "REFS_DIR", refs_dir)
+    finished = threading.Event()
+    worker = webapp._generation_worker
+
+    def notify_on_finish(*args):
+        try:
+            worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(webapp, "_generation_worker", notify_on_finish)
+    client = webapp.app.test_client()
+    row = _row("sorting small bolts")
+    settings = {"model": "gpt-image-1", "format": "png", "n": 1}
+    reference = refs_dir / "audit" / "fixture.png"
+    if change == "reference":
+        reference.parent.mkdir(parents=True)
+        reference.write_bytes(base64.b64decode(PNG_B64))
+
+    def generate():
+        finished.clear()
+        response = client.post("/api/generate", json={
+            "character": CHAR, "variations": [row], "settings": settings,
+        })
+        assert response.status_code == 200
+        assert finished.wait(timeout=3)
+        info = client.get(f"/api/generate/{response.json['job_id']}").json
+        assert info["status"] == "completed"
+        return info["completed"]
+
+    assert generate() == 1
+    assert generate() == 0
+    if change == "reference":
+        reference.write_bytes(base64.b64decode(PNG_B64) + b"new synthetic reference")
+    else:
+        settings[change] = {"model": "gpt-image-1.5", "format": "webp"}[change]
+
+    assert generate() == 1
+    assert generate() == 0
+    assert len(calls) == 2
+    entries = list(big.Manifest(out).data.values())
+    assert len({entry["request_key"] for entry in entries}) == 2
+    if change == "reference":
+        assert calls[0]["image"][0][1] != calls[1]["image"][0][1]
+
+
+def test_web_reuses_a_compatible_legacy_result_but_respects_a_changed_model(out, monkeypatch):
+    row = _row("sorting small bolts")
+    path = big.save_image(PNG_B64, out, CHAR["name"], "morning", 1, "png")
+    big.Manifest(out).add(big.manifest_key(out, path), {
+        "filename": str(path.relative_to(out)),
+        "prompt_hash": big.prompt_hash(big.build_prompt(CHAR, row)),
+        "model": "gpt-image-1", "quality": "medium", "size": "1024x1536",
+    })
+    calls = _fake_openai(monkeypatch)
+    settings = {"model": "gpt-image-1", "format": "png"}
+    _new_job("abcd0001")
+    webapp._generation_worker("abcd0001", dict(CHAR), [row], settings, [])
+    assert not calls
+    assert webapp._jobs["abcd0001"]["status"] == "completed"
+
+    _new_job("abcd0002")
+    webapp._generation_worker("abcd0002", dict(CHAR), [row], {**settings, "model": "gpt-image-1.5"}, [])
+    assert len(calls) == 1 and calls[0]["model"] == "gpt-image-1.5"
+    assert path.read_bytes() == base64.b64decode(PNG_B64)
+
+
 # ── OPEN_SOURCE-04: cancel does not deadlock ─────────────────────
 
 def test_cancel_lets_the_worker_exit_and_frees_the_lock(out, monkeypatch):
